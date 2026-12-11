@@ -38,5 +38,5 @@ The packaged executable is normally placed under `dist`. Test it on a clean Wind
 ## Important limitations
 - SQLite is designed for a single-machine/local installation. It is not a shared multi-computer clinic database.
 - Existing records in another MySQL database are not imported automatically. Export and migrate those records separately before replacing an existing deployment.
-- The current sample app retains its original demo accounts and plaintext password handling. Change/remove demo credentials and implement password hashing plus proper authorization before using real patient information.
-- This is an academic/demo application, not a validated clinical records system. Apply appropriate privacy, access-control, retention, backup, and security requirements before any real-world use.
+- The current sample app retains its original demo accounts and plaintext password handling. this app uses demo credentials and haven't implement password hashing and proper authorization.
+- This is an academic/demo application, not a validated clinical records system. not designed for any real-world use yet.
