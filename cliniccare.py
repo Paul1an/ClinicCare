@@ -1,5 +1,19 @@
 import flet as ft
+import csv
+import os
+import subprocess
+import sys
 from datetime import date, datetime, timedelta
+from pathlib import Path
+
+from cliniccare_storage import (
+    initialize as initialize_database,
+    load_state as load_database_state,
+    save_state as save_database_state,
+    backup_database,
+    database_path,
+    documents_dir,
+)
 
 # ---------- theme ----------
 MAROON = "#6B0F14"
@@ -12,12 +26,12 @@ MUTED = "#8A6A5A"
 GREEN = "#2E7D32"
 RED = "#C62828"
 
-ALLOWED_DOMAINS = ("gmail.com", "yahoo.com")
-DOMAIN_MSG = "Only @gmail.com and @yahoo.com emails are accepted."
+ALLOWED_DOMAINS = ("gmail.com", "yahoo.com", "proton.me", "proton.com", "outlook.com", "hotmail.com")
+DOMAIN_MSG = "Only @gmail.com, @yahoo.com, @proton.me, @proton.com, @outlook.com, and @hotmail.com emails are accepted."
 
 
 def valid_email(em):
-    """True only for name@gmail.com or name@yahoo.com."""
+    """True only for name@gmail.com, name@yahoo.com, name@proton.me, name@proton.com, name@outlook.com, name@hotmail.com."""
     em = (em or "").strip().lower()
     if em.count("@") != 1:
         return False
@@ -152,9 +166,30 @@ def med_status(m):
 
 
 def main(page: ft.Page):
+    global PATIENTS, INVENTORY, CONSULTS, ACCOUNTS
+    initialize_database()
+    saved_state = load_database_state()
+    if saved_state:
+        PATIENTS = saved_state.get("patients", PATIENTS)
+        INVENTORY = saved_state.get("inventory", INVENTORY)
+        CONSULTS = saved_state.get("consultations", CONSULTS)
+        ACCOUNTS = saved_state.get("accounts", ACCOUNTS)
+    else:
+        save_database_state({
+            "patients": PATIENTS, "inventory": INVENTORY,
+            "consultations": CONSULTS, "accounts": ACCOUNTS,
+        })
     page.title = "ClinicCare"
     state = {"screen": "signup", "params": {}, "user": None}
     sid = str(id(page))
+
+    def persist_all():
+        save_database_state({
+            "patients": PATIENTS,
+            "inventory": INVENTORY,
+            "consultations": CONSULTS,
+            "accounts": ACCOUNTS,
+        })
 
     def can(action):
         role = (state["user"] or {}).get("role", "Guest")
@@ -314,6 +349,7 @@ def main(page: ft.Page):
 
         def do_save(e):
             if on_save() is not False:
+                persist_all()
                 close_dlg(dlg)
                 render()
 
@@ -425,6 +461,7 @@ def main(page: ft.Page):
                     acc = {"name": em.split("@")[0].title(), "email": em, "password": p,
                            "role": "Guest", "status": "Active"}
                     ACCOUNTS.append(acc)
+                    persist_all()
                     return login(acc)
             else:
                 acc = next((a for a in ACCOUNTS if a["email"] == em and a["password"] == p), None)
@@ -595,6 +632,8 @@ def main(page: ft.Page):
             body.append(btn("New consultation", lambda e: go("new_consult", pid=p["id"]), "gold", ICON.ADD))
         if can("edit_patient"):
             body.append(btn("Edit patient", edit_patient, "outline", ICON.EDIT))
+        body.append(btn("Print / Export patient record (PDF)", lambda e: export_patient_pdf(p),
+                        "outline", ICON.PICTURE_AS_PDF))
         return shell(header(p["name"], f'{p["id"]} · {p["program"]}', ("patients", {})), body, "patients")
 
     # =====================================================
@@ -668,6 +707,7 @@ def main(page: ft.Page):
                 "assessment": assess.value or "—", "treatment": treat.value or "—", "medicine": m, "qty": n,
                 "status": status.value, "temp": temp.value or "—", "bp": bp.value or "—",
                 "pulse": pulse.value or "—", "follow": follow.value or "None"})
+            persist_all()
             toast("Consultation saved")
             go("consults")
 
@@ -703,9 +743,12 @@ def main(page: ft.Page):
         if c["status"] == "Pending" and can("consult_write"):
             def complete(e):
                 c["status"] = "Completed"
+                persist_all()
                 toast("Marked as completed")
                 render()
             body.append(btn("Mark as completed", complete, "gold", ICON.CHECK))
+        body.append(btn("Print / Export consultation (PDF)", lambda e: export_consult_pdf(c),
+                        "outline", ICON.PICTURE_AS_PDF))
         return shell(header("Consultation detail", f'{p["name"]} · {c["date"]}', ("consults", {})), body, "consults")
 
     # =====================================================
@@ -818,9 +861,137 @@ def main(page: ft.Page):
             body.append(btn("Edit item", edit_item, "outline", ICON.EDIT))
         return shell(header(m["name"], "Medicine detail", ("inventory", {})), body, "inventory")
 
-    # =====================================================
-    # REPORTS
-    # =====================================================
+    # ---------- document generation / printing ----------
+    def open_document(path):
+        path = str(path)
+        try:
+            if sys.platform.startswith("win"):
+                os.startfile(path)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", path])
+            else:
+                subprocess.Popen(["xdg-open", path])
+            toast(f"Opened: {Path(path).name}")
+        except Exception as ex:
+            toast(f"Could not open document: {ex}")
+
+    def export_record_pdf(title, rows, folder, filename_prefix):
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4
+            from reportlab.lib.styles import getSampleStyleSheet
+            from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+            from reportlab.lib.units import mm
+        except ImportError:
+            toast("PDF support is missing. Install reportlab from requirements.txt.")
+            return
+        out = documents_dir() / folder / f"{filename_prefix}-{datetime.now():%Y%m%d-%H%M%S}.pdf"
+        styles = getSampleStyleSheet()
+        story = [Paragraph("ClinicCare", styles["Title"]),
+                 Paragraph(title, styles["Heading2"]),
+                 Paragraph(f"Generated: {datetime.now():%B %d, %Y %H:%M}", styles["Normal"]),
+                 Spacer(1, 10)]
+        data = [[str(k), str(v)] for k, v in rows]
+        table = Table(data, colWidths=[42*mm, 125*mm])
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#FFF4E0")),
+            ("TEXTCOLOR", (0, 0), (0, -1), colors.HexColor("#6B0F14")),
+            ("FONTNAME", (0, 0), (0, -1), "Helvetica-Bold"),
+            ("GRID", (0, 0), (-1, -1), 0.4, colors.HexColor("#D8C6A5")),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("FONTSIZE", (0, 0), (-1, -1), 9),
+            ("LEFTPADDING", (0, 0), (-1, -1), 7),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+            ("TOPPADDING", (0, 0), (-1, -1), 6),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+        ]))
+        story.append(table)
+        SimpleDocTemplate(str(out), pagesize=A4).build(story)
+        open_document(out)
+
+    def export_patient_pdf(p):
+        rows = [
+            ("Student ID", p.get("id", "")), ("Full name", p.get("name", "")),
+            ("Program", p.get("program", "")), ("Department", p.get("dept", "")),
+            ("Age", p.get("age", "")), ("Sex", p.get("sex", "")),
+            ("Blood type", p.get("blood", "")), ("Contact", p.get("contact", "")),
+            ("Emergency contact", p.get("em_name", "")),
+            ("Relationship", p.get("em_rel", "")), ("Emergency number", p.get("em_contact", "")),
+        ]
+        export_record_pdf("Patient Record", rows, "patients", f"patient-{p.get('id', 'record')}")
+
+    def export_consult_pdf(c):
+        p = patient_by_id(c["pid"]) or {}
+        rows = [
+            ("Consultation ID", c.get("id", "")), ("Patient", p.get("name", "Unknown")),
+            ("Student ID", c.get("pid", "")), ("Date", c.get("date", "")),
+            ("Chief complaint", c.get("reason", "")), ("Assessment", c.get("assessment", "")),
+            ("Treatment", c.get("treatment", "")), ("Medicine", c.get("medicine") or "None"),
+            ("Quantity", c.get("qty", 0)), ("Status", c.get("status", "")),
+            ("Temperature", c.get("temp", "")), ("Blood pressure", c.get("bp", "")),
+            ("Pulse", c.get("pulse", "")), ("Follow-up", c.get("follow", "")),
+        ]
+        export_record_pdf("Consultation Record", rows, "consultations", f"consultation-{c.get('id', 'record')}")
+
+    def create_backup(e=None):
+        target = backup_database()
+        toast(f"Backup created: {target}")
+
+    def export_report_csv(e=None):
+        out = documents_dir() / "reports" / f"cliniccare-report-{datetime.now():%Y%m%d-%H%M%S}.csv"
+        with out.open("w", newline="", encoding="utf-8-sig") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["Consultation ID", "Date", "Patient ID", "Patient", "Reason",
+                             "Assessment", "Treatment", "Medicine", "Quantity", "Status",
+                             "Temperature", "Blood Pressure", "Pulse", "Follow-up"])
+            for c in CONSULTS:
+                p = patient_by_id(c["pid"]) or {}
+                writer.writerow([c["id"], c["date"], c["pid"], p.get("name", ""),
+                                 c["reason"], c["assessment"], c["treatment"], c["medicine"],
+                                 c["qty"], c["status"], c["temp"], c["bp"], c["pulse"], c["follow"]])
+        open_document(out)
+
+    def export_report_pdf(e=None):
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.pagesizes import A4, landscape
+            from reportlab.lib.styles import getSampleStyleSheet
+            from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
+            from reportlab.lib.units import mm
+        except ImportError:
+            toast("PDF support is missing. Install reportlab from requirements.txt.")
+            return
+        out = documents_dir() / "reports" / f"cliniccare-report-{datetime.now():%Y%m%d-%H%M%S}.pdf"
+        styles = getSampleStyleSheet()
+        doc = SimpleDocTemplate(str(out), pagesize=landscape(A4),
+                                rightMargin=12*mm, leftMargin=12*mm,
+                                topMargin=12*mm, bottomMargin=12*mm)
+        story = [Paragraph("ClinicCare — Consultation Report", styles["Title"]),
+                 Paragraph(f"Generated: {datetime.now():%B %d, %Y %H:%M}", styles["Normal"]),
+                 Spacer(1, 8)]
+        data = [["ID", "Date", "Patient", "Complaint", "Assessment", "Medicine", "Qty", "Status"]]
+        for c in CONSULTS:
+            p = patient_by_id(c["pid"]) or {}
+            clean = lambda value: str(value or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+            data.append([str(c["id"]), clean(c["date"]), clean(p.get("name", "Unknown")),
+                         clean(c["reason"]), clean(c["assessment"]), clean(c["medicine"] or "—"),
+                         str(c["qty"]), clean(c["status"])])
+        table = Table(data, repeatRows=1, colWidths=[12*mm, 22*mm, 34*mm, 35*mm, 48*mm, 38*mm, 12*mm, 22*mm])
+        table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#6B0F14")),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
+            ("FONTSIZE", (0, 0), (-1, -1), 7),
+            ("GRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D8C6A5")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FFF4E0")]),
+            ("VALIGN", (0, 0), (-1, -1), "TOP"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ]))
+        story.append(table)
+        doc.build(story)
+        open_document(out)
+
     def reports():
         reasons = {}
         for c in CONSULTS:
@@ -842,9 +1013,11 @@ def main(page: ft.Page):
                         T(n, 11, DARK, True)]) for r, n in top]
 
         body = [
-            ft.Row([btn("Export PDF", lambda e: toast("PDF export is a demo action"), "outline", ICON.PICTURE_AS_PDF, True),
-                    btn("Export CSV", lambda e: toast("CSV export is a demo action"), "outline", ICON.TABLE_CHART, True)],
+            ft.Row([btn("Export PDF / Print", export_report_pdf, "outline", ICON.PICTURE_AS_PDF, True),
+                    btn("Export CSV", export_report_csv, "outline", ICON.TABLE_CHART, True)],
                    spacing=8),
+            btn("Back up local database", create_backup, "outline", ICON.SAVE),
+            T(f"Local database: {database_path()}", 9, MUTED),
             stat(str(len(CONSULTS)), "Consultations"),
             stat_row(stat(str(dispensed), "Items dispensed"),
                      stat(f'{len([c for c in CONSULTS if c["status"] == "Pending"])}', "Pending")),
